@@ -437,9 +437,10 @@ void WebSocketContext::sendCallback(evutil_socket_t /*fd*/, short /*events*/, vo
     auto* self = static_cast<WebSocketContext*>(arg);
     if (!self || !self->base) return;
 
-    self->flushSendQueue();
-    // After flushing mark the flag
+    // Clear the flag before draining, so a sender that enqueues after
+    // flushSendQueue() has swapped the queue can schedule another flush.
     self->send_flush_pending.store(false, std::memory_order_release);
+    self->flushSendQueue();
 }
 
 void WebSocketContext::eventCallback(bufferevent* bev, short events, void* ctx) {
