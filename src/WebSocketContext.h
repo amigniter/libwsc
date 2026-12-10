@@ -169,6 +169,7 @@ private:
     };
 
     std::deque<Pending> send_queue;
+    std::deque<Pending> flush_queue; // event-thread only
     std::mutex send_queue_mutex;
     
     void flushSendQueue();

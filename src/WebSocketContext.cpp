@@ -130,8 +130,10 @@ void WebSocketContext::start() {
 
     libeventThreads();
 
+    connection_state.store(ConnectionState::CONNECTING, std::memory_order_release);
     event_thread = std::thread([self]() {
         self->run();
+        self->connection_state.store(ConnectionState::DISCONNECTED, std::memory_order_release);
     });
 }
 
@@ -437,9 +439,10 @@ void WebSocketContext::sendCallback(evutil_socket_t /*fd*/, short /*events*/, vo
     auto* self = static_cast<WebSocketContext*>(arg);
     if (!self || !self->base) return;
 
-    self->flushSendQueue();
-    // After flushing mark the flag
+    // Clear before draining: a producer arriving after the swap must
+    // be able to schedule another callback.
     self->send_flush_pending.store(false, std::memory_order_release);
+    self->flushSendQueue();
 }
 
 void WebSocketContext::eventCallback(bufferevent* bev, short events, void* ctx) {
@@ -453,12 +456,8 @@ void WebSocketContext::readCallback(bufferevent* bev, void* ctx) {
 }
 
 inline void WebSocketContext::requestWakeup() {
-    event* ev = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(base_mutex);
-        ev = wakeup_event;
-    }
-    if (ev) event_active(ev, 0, 0);
+    std::lock_guard<std::mutex> lk(base_mutex);
+    if (wakeup_event) event_active(wakeup_event, 0, 0);
 }
 
 inline void WebSocketContext::requestLoopExit() {
@@ -481,13 +480,9 @@ inline void WebSocketContext::requestSendFlush()
     if (send_flush_pending.exchange(true, std::memory_order_acq_rel))
         return;
 
-    event* ev = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(base_mutex);
-        ev = send_event;
-    }
-    if (ev) {
-        event_active(ev, 0, 0);
+    std::lock_guard<std::mutex> lk(base_mutex);
+    if (send_event) {
+        event_active(send_event, 0, 0);
     } else {
         // couldn't schedule, allow future attempts
         send_flush_pending.store(false, std::memory_order_release);
@@ -861,10 +856,13 @@ void WebSocketContext::handleRead(bufferevent* bev) {
         evbuffer_drain(input, headerBytes);
         upgraded.store(true);
 
-        connection_state.store(ConnectionState::CONNECTED, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(send_queue_mutex);
+            connection_state.store(ConnectionState::CONNECTED, std::memory_order_release);
+        }
 
         // Send Pending Queue
-        log_debug("Flushing %zu queued messages…", send_queue.size());
+        log_debug("Flushing queued messages after upgrade");
         flushSendQueue();
 
         OpenCallback cb;
@@ -897,7 +895,8 @@ void WebSocketContext::handleRead(bufferevent* bev) {
 }
 
 void WebSocketContext::flushSendQueue() {
-    std::deque<Pending> local;
+    if (connection_state.load(std::memory_order_acquire) == ConnectionState::CONNECTING) return;
+    auto& local = flush_queue;
     {
         std::lock_guard<std::mutex> lk(send_queue_mutex);
         local.swap(send_queue);
@@ -934,6 +933,7 @@ void WebSocketContext::flushSendQueue() {
             continue;
         }
     }
+    local.clear();
 }
 
 static bool hasInvalidHandshakeChars(const std::string& s) {
@@ -1071,65 +1071,31 @@ bool WebSocketContext::close(CloseCode code, const std::string& reason) {
 }
 
 bool WebSocketContext::sendData(const void* data, size_t length, MessageType type) {
-    ConnectionState state = connection_state.load(std::memory_order_acquire);
+    if (type != MessageType::TEXT && type != MessageType::BINARY)
+        return false;
+    if (length && !data) return false;
 
-    if (type == MessageType::CLOSE) return false;
-    
-    // While CONNECTING: queue only
-    if (state == ConnectionState::CONNECTING) {
-        std::lock_guard<std::mutex> lk(send_queue_mutex);
-        if (send_queue.size() >= MAX_QUEUE_SIZE) {
-            log_error("Send queue full—dropping packet");
-            return false;
-        }
-        if (type == MessageType::TEXT) {
-            send_queue.emplace_back(
-                std::string(reinterpret_cast<const char*>(data), length)
-            );
-        } else {
-            send_queue.emplace_back(
-                std::vector<uint8_t>(
-                    reinterpret_cast<const uint8_t*>(data),
-                    reinterpret_cast<const uint8_t*>(data) + length
-                )
-            );
-        }
-
-        log_debug("Queued %zu bytes during CONNECTING", length);
-
-        return true;
-    }
-
-    // After CONNECTING:
-    // Only event thread sends.
-    if (isEventThread()) {
-        return sendNow(data, length, type);
-    }
-
-    // Not event thread: queue and poke event loop (send_event)
+    bool schedule = false;
     {
         std::lock_guard<std::mutex> lk(send_queue_mutex);
-        if (send_queue.size() >= MAX_QUEUE_SIZE) {
-            log_error("Send queue full—dropping packet");
+        const auto state = connection_state.load(std::memory_order_acquire);
+        if (stop_requested.load(std::memory_order_acquire) ||
+            (state != ConnectionState::CONNECTING && state != ConnectionState::CONNECTED))
             return false;
-        }
-
+        if (send_queue.size() >= MAX_QUEUE_SIZE) return false;
         if (type == MessageType::TEXT) {
-            send_queue.emplace_back(
-                std::string(reinterpret_cast<const char*>(data), length)
-            );
+            send_queue.emplace_back(std::string(length ? static_cast<const char*>(data) : "", length));
         } else {
-            send_queue.emplace_back(
-                std::vector<uint8_t>(
-                    reinterpret_cast<const uint8_t*>(data),
-                    reinterpret_cast<const uint8_t*>(data) + length
-                )
-            );
+            std::vector<uint8_t> bytes;
+            if (length) {
+                const auto* p = static_cast<const uint8_t*>(data);
+                bytes.assign(p, p + length);
+            }
+            send_queue.emplace_back(std::move(bytes));
         }
+        schedule = state == ConnectionState::CONNECTED;
     }
-
-    requestSendFlush();
-
+    if (schedule) requestSendFlush();
     return true;
 }
 
@@ -1210,42 +1176,31 @@ void WebSocketContext::send(evbuffer* buf, const void* raw_data, size_t raw_len,
     log_debug("send frame: b1=0x%02X b2=0x%02X len=%zu compress=%d\n",
               b1, b2, payload_len, do_compress);
 
-    auto out = buf;
-
-    evbuffer_add(out, &b1, 1);
-    evbuffer_add(out, &b2, 1);
-
-    if ((b2 & 0x7F) == 126) {
-        uint16_t len = htons(static_cast<uint16_t>(payload_len));
-        evbuffer_add(out, &len, 2);
-    } else if ((b2 & 0x7F) == 127) {
-        uint64_t len = htonll(static_cast<uint64_t>(payload_len));
-        evbuffer_add(out, &len, 8);
+    // Assemble the entire frame before touching the output buffer.
+    static thread_local std::vector<uint8_t> frame;
+    const size_t header_len = 2 + (payload_len <= 125 ? 0 : payload_len <= 65535 ? 2 : 8) + 4;
+    if (payload_len > frame.max_size() - header_len) return;
+    frame.resize(header_len + payload_len);
+    frame[0] = b1;
+    frame[1] = b2;
+    size_t pos = 2;
+    if (payload_len > 125 && payload_len <= 65535) {
+        frame[pos++] = static_cast<uint8_t>(payload_len >> 8);
+        frame[pos++] = static_cast<uint8_t>(payload_len);
+    } else if (payload_len > 65535) {
+        const uint64_t n = payload_len;
+        for (int shift = 56; shift >= 0; shift -= 8)
+            frame[pos++] = static_cast<uint8_t>(n >> shift);
     }
-
-    // ---- Fast masking (single evbuffer_add) ----
-    uint8_t mask_key[4];
-
     thread_local std::random_device rd;
-
     const uint32_t mask32 = static_cast<uint32_t>(rd());
+    uint8_t mask_key[4];
     std::memcpy(mask_key, &mask32, sizeof(mask_key));
-
-    // Write mask key
-    evbuffer_add(out, mask_key, sizeof(mask_key));
-
-    // Mask payload into one contiguous buffer, then add once
-    static thread_local std::vector<uint8_t> masked;
-    masked.resize(payload_len);
-
-    const uint8_t* src = payload_ptr;
-
-    for (size_t i = 0; i < payload_len; ++i) {
-        masked[i] = src[i] ^ mask_key[i & 3];
-    }
-
-    // Add
-    evbuffer_add(out, masked.data(), masked.size());
+    std::memcpy(frame.data() + pos, mask_key, sizeof(mask_key));
+    pos += sizeof(mask_key);
+    for (size_t i = 0; i < payload_len; ++i)
+        frame[pos + i] = payload_ptr[i] ^ mask_key[i & 3];
+    evbuffer_add(buf, frame.data(), frame.size());
 }
 
 void WebSocketContext::sendPing() {
