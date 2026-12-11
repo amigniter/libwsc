@@ -11,34 +11,53 @@ Built on libevent; only zlib (for deflate) and OpenSSL (for TLS) are optional ex
 
 **libwsc** is a standalone asynchronous WebSocket library. Its client implementation has been validated against the [Autobahn Testsuite](https://github.com/crossbario/autobahn-testsuite).
 
-It passes the Autobahn WebSocket Testsuite (including permessage-deflate) with performance comparable to or exceeding common C/C++ clients. You can find the test results [here](https://amigniter.github.io/libwsc/autobahn/index.html). The _examples/autobahn.cpp_ example can be used to run the Autobahn Testsuite locally and reproduce the results.
+Published Autobahn WebSocket Testsuite results (including permessage-deflate) are available [here](https://amigniter.github.io/libwsc/autobahn/index.html). The _examples/autobahn.cpp_ example can be used to run the Autobahn Testsuite locally and reproduce the results.
 
 ## Features
 
 * RFC 6455–compliant handshake, framing, masking, and control frames
 * Per-message deflate compression
-* Event-driven, asynchronous I/O using libevent (`bufferevent`)
+* Event-driven, asynchronous I/O using libevent
+* Shared client event loop pool with configurable worker count
 * Optional TLS/SSL support via OpenSSL (handled internally)
 * UTF-8 validation per WebSocket specification
 * **Fully thread-safe design** (concurrent connect / disconnect / send / receive)
 * Clear separation between public API and internal implementation
 * CMake-based build for portability
-* **Very small footprint**: ~110 KB stripped shared library on x86_64 Linux (Release)
+* Lightweight implementation
 
-### Client improvements in v1.1.0
+### Client architecture (v1.3.0)
 
-* Completely redesigned internal architecture based on an event-driven model
-* Thread-safe client API with internal serialization and state management
-* Clear separation between public API and internal implementation
-* Robust connection lifecycle handling (connect, disconnect, shutdown)
-* TLS support fully encapsulated inside the library
-* **Threading model**
-  * All libevent / bufferevent operations are executed on a single internal event thread.
-  * Public API methods are safe to call from any thread; they enqueue work to the event loop.
-  * User callbacks are invoked on the event thread.
-  * The context object is managed via `std::shared_ptr` and keeps itself alive while async operations are in flight.
+* Shared event loop pool replaces the previous per-client event thread model.
+* Each worker owns its libevent event loop and asynchronous DNS base. Client connections are distributed across workers in round-robin order.
+* Each connection remains assigned to its worker throughout its active lifecycle.
+* Thread-safe client API with internal serialization and FIFO send queue handling.
+* Client transport operations and callbacks execute on the assigned worker thread. Callbacks for different connections may execute concurrently; avoid blocking callbacks, as other connections may share the same worker.
+* Connection contexts are managed via `std::shared_ptr` to keep them alive during asynchronous operations.
+* Optimized frame serialization and masking key generation.
+* On Linux, small plaintext WebSocket frames can use a direct non-blocking socket write when the output buffer is empty, with buffered fallback for partial writes or backpressure. WSS continues to use the TLS-enabled buffered transport.
 
-### WebSocket server (new in v1.2.0)
+#### Configuring client workers
+
+The shared client worker pool defaults to **4 workers**. Applications can configure the worker count through the static `WebSocketClient::setWorkerCount()` method before the pool is first initialized.
+
+```cpp
+#include "WebSocketClient.h"
+
+int main() {
+    if (!WebSocketClient::setWorkerCount(2)) {
+        return 1;
+    }
+
+    // Create and connect WebSocket clients as usual.
+}
+```
+
+Valid worker counts range from 1 to 64. The method returns `false` if the count is invalid or the pool has already been initialized. If no configuration is provided, the default of 4 workers is used.
+
+The worker count is shared across client connections using the pool; it is not a per-connection setting. Choose the count according to the workload, callback processing cost and available CPU resources. This setting does not configure the WebSocket server's event loop.
+
+### WebSocket server (since v1.2.0)
 
 * Optional server build (`LIBWSC_BUILD_SERVER=ON`); the client-only build remains the default.
 * Plain WS and TLS-enabled WSS listeners (`USE_TLS=ON` for TLS support).

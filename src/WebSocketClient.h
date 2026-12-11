@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <cstring>
+#include <cstddef>
 #include "WebSocketHeaders.h"
 #include "WebSocketTLSOptions.h"
 
@@ -84,6 +85,13 @@ public:
      * \brief Construct a new WebSocket client instance.
      */
     WebSocketClient();
+
+    /**
+     * \brief Configure the shared client worker pool for the process.
+     * Call before the first connect(). Default: 4; valid range: 1–64.
+     * Returns false for invalid counts or once pool initialization has begun.
+     */
+    static bool setWorkerCount(std::size_t count);
 
     /**
      * \brief Destroy the WebSocket client and release all resources.

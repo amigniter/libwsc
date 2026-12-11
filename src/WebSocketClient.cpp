@@ -6,11 +6,16 @@
 
 #include "WebSocketClient.h"
 #include "WebSocketContext.h"
+#include "WebSocketEventLoopPool.h"
 
 #include <arpa/inet.h>
 #include <iomanip>
 
 WebSocketClient::WebSocketClient() = default;
+
+bool WebSocketClient::setWorkerCount(std::size_t count) {
+    return WebSocketEventLoopPool::setWorkerCount(count);
+}
 
 WebSocketClient::~WebSocketClient() {
     disconnect();

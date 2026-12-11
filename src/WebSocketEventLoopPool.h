@@ -27,6 +27,7 @@ public:
         std::unique_ptr<Impl> impl_;
     };
 
+    static bool setWorkerCount(std::size_t count);
     static WebSocketEventLoopPool& instance();
     static bool onWorkerThread();
     static bool initializeThreads();

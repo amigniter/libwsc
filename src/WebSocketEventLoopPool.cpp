@@ -8,10 +8,19 @@
 #include <stdexcept>
 #include <utility>
 #include <exception>
-#include <cstdlib>
-#include <cstdio>
 
-namespace { thread_local const void* current_worker = nullptr; }
+namespace {
+thread_local const void* current_worker = nullptr;
+struct PoolConfig {
+    std::mutex mutex;
+    std::size_t count = 4;
+    bool frozen = false;
+};
+PoolConfig& poolConfig() {
+    static PoolConfig config;
+    return config;
+}
+}
 
 struct WebSocketEventLoopPool::Worker::Impl {
     event_base* base = nullptr;
@@ -108,25 +117,25 @@ WebSocketEventLoopPool::Worker& WebSocketEventLoopPool::acquire() {
 }
 std::size_t WebSocketEventLoopPool::size() const { return workers_.size(); }
 
+bool WebSocketEventLoopPool::setWorkerCount(std::size_t count) {
+    if (count < 1 || count > 64) return false;
+    auto& config = poolConfig();
+    std::lock_guard<std::mutex> lock(config.mutex);
+    if (config.frozen) return false;
+    config.count = count;
+    return true;
+}
+
 WebSocketEventLoopPool& WebSocketEventLoopPool::instance() {
     static WebSocketEventLoopPool pool([]() -> std::size_t {
-        std::size_t count = 4;
-        const char* value = std::getenv("LIBWSC_WORKERS");
-        if (value && *value) {
-            unsigned parsed = 0;
-            bool valid = true;
-            for (const char* p = value; *p; ++p) {
-                if (*p < '0' || *p > '9') { valid = false; break; }
-                parsed = parsed * 10 + static_cast<unsigned>(*p - '0');
-                if (parsed > 64) { valid = false; break; }
-            }
-            if (valid && parsed > 0) count = parsed;
-        }
-        std::fprintf(stderr, "[libwsc] WebSocket workers: %zu\n", count);
-        return count;
+        auto& config = poolConfig();
+        std::lock_guard<std::mutex> lock(config.mutex);
+        config.frozen = true;
+        return config.count;
     }());
     return pool;
 }
+
 bool WebSocketEventLoopPool::onWorkerThread() { return current_worker != nullptr; }
 bool WebSocketEventLoopPool::initializeThreads() {
     static const bool ready = evthread_use_pthreads() == 0;
