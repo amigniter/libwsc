@@ -1,4 +1,5 @@
 #include "WebSocketServer.h"
+#include "WebSocketEventLoopPool.h"
 #include "base64.h"
 #include "sha1.hpp"
 
@@ -484,7 +485,7 @@ bool WebSocketServer::listen(const std::string& address, uint16_t port) {
 	std::lock_guard<std::mutex> lock(impl_->mutex);
 	if (impl_->worker.joinable() || impl_->running || !impl_->authenticate)return false;
 	impl_->tlsEnabled = false;
-	static const bool ready = evthread_use_pthreads() == 0;
+	static const bool ready = WebSocketEventLoopPool::initializeThreads();
 	if (!ready)return false;
 	sockaddr_storage addr;
 	std::memset(&addr, 0, sizeof(addr));
@@ -566,7 +567,7 @@ bool WebSocketServer::listenTLS(const std::string& address, uint16_t port, const
 		return false;
 	}
 	impl_->sslCtx = ctx;
-	static const bool ready = evthread_use_pthreads() == 0;
+	static const bool ready = WebSocketEventLoopPool::initializeThreads();
 	if (!ready) {
 		SSL_CTX_free(ctx);
 		impl_->sslCtx = nullptr;

@@ -20,6 +20,8 @@
 #include <event2/thread.h>
 
 #include <atomic>
+#include <condition_variable>
+#include "WebSocketEventLoopPool.h"
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -99,7 +101,6 @@ public:
     bool rxIsTerminating() const override;
 
 private:
-    static void libeventThreads();
     bool containsHeader(const std::string& response, const std::string& header) const;
 
     // Static callbacks - these will be called by libevent
@@ -107,11 +108,10 @@ private:
     static void eventCallback(bufferevent* bev, short events, void *ctx);
     static void timeoutCallback(evutil_socket_t fd, short event, void *arg);
     static void pingCallback(evutil_socket_t fd, short event, void *arg);
-    static void wakeupCallback(evutil_socket_t fd, short event, void *arg);
-    static void sendCallback(evutil_socket_t fd, short events, void *arg);
     static void closeTimerCb(evutil_socket_t fd, short events, void *arg);
 
     void run();
+    void finish();
     void cleanup();
 
     // Member callback implementations
@@ -121,12 +121,11 @@ private:
 
     inline void requestLoopExit();
     inline void requestSendFlush();
-    inline void requestWakeup();
     inline void armCloseTimer();
 
     bool close(int code = 1000, const std::string& reason = "Normal closure");
     bool close(CloseCode code, const std::string& reason);
-    void send(evbuffer* buf, const void* data, size_t len, MessageType type = MessageType::TEXT);
+    bool send(evbuffer* buf, const void* data, size_t len, MessageType type = MessageType::TEXT);
 
     bool sendNow(const void* data, size_t length, MessageType type);    //event thread only
     void stopNow();
@@ -148,7 +147,12 @@ private:
     std::string accept;
 
     std::mutex cb_mutex;
-    std::mutex base_mutex;
+    std::mutex lifecycle_mutex;
+    std::condition_variable lifecycle_cv;
+    bool completed = true;
+    std::shared_ptr<WebSocketContext> keep_alive;
+    std::atomic<WebSocketEventLoopPool::Worker*> worker{nullptr};
+    std::atomic_bool exit_pending{false};
 
     OpenCallback on_open;
     ErrorCallback on_error;
@@ -180,13 +184,8 @@ private:
     bufferevent* _bev = nullptr;
 
     // Thread/state
-    std::thread event_thread;
-    std::thread::id event_tid{};
-    mutable std::mutex event_tid_mutex;
     std::atomic_bool running{false};
-
-	void setEventThreadId();
-	bool isEventThread() const;
+    bool isEventThread() const;
 
     void sendHandshakeRequest();
 
@@ -223,13 +222,11 @@ private:
     // Timeout / Ping / Wakeup
     struct event *timeout_event = nullptr;
     struct event *ping_event = nullptr;
-    struct event *wakeup_event = nullptr;
 
     // Ping liveness
     int pings_outstanding = 0;
     static constexpr int MAX_MISSED_PONGS = 2;
 
     // Sender
-    struct event *send_event = nullptr;
     std::atomic_bool send_flush_pending{false};
 };

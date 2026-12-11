@@ -42,6 +42,7 @@ endif()
 set (LIBWSC_SOURCES 
   src/WebSocketClient.cpp 
   src/WebSocketContext.cpp 
+  src/WebSocketEventLoopPool.cpp
   src/Utf8Validator.cpp 
   src/WebSocketReceiver.cpp 
   src/base64.cpp)
@@ -53,6 +54,7 @@ set (LIBWSC_HEADERS
   src/WebSocketHeaders.h
   src/WebSocketTLSOptions.h
   src/WebSocketContext.h
+  src/WebSocketEventLoopPool.h
   src/IWebSocketSinks.h
   src/WebSocketReceiver.h)
 

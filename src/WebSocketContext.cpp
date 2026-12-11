@@ -5,6 +5,13 @@
  */
 #include "WebSocketContext.h"
 #include "Logger.h"
+#include <limits>
+#include <cstring>
+#ifdef __linux__
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <cerrno>
+#endif
 #ifdef USE_TLS
   #include <openssl/ssl.h>
   #include <openssl/sha.h>
@@ -12,7 +19,7 @@
 #endif
 //#include <sstream>
 
-static std::once_flag g_evthread_once;
+
 
 WebSocketContext::WebSocketContext(const Config& cfg) : _cfg(cfg), receiver(*this) {
     key = getWebSocketKey();
@@ -59,39 +66,15 @@ void WebSocketContext::cleanup() {
         _bev = nullptr;
     }
 
-    if (dns_base) {
-        evdns_base_free(dns_base, 0);
-        dns_base = nullptr;
-    }
-
-    event* wev = nullptr;
-    event* sev = nullptr;
-    event_base* b = nullptr;
-
+    dns_base = nullptr;
+    base = nullptr;
+    running.store(false, std::memory_order_release);
     {
-        std::lock_guard<std::mutex> lk(base_mutex);
-        wev = wakeup_event;
-        sev = send_event;
-        b = base;
-
-        wakeup_event = nullptr;
-        send_event = nullptr;
-        base = nullptr;
+        std::lock_guard<std::mutex> lock(send_queue_mutex);
+        send_queue.clear();
     }
+    flush_queue.clear();
 
-    if (wev) {
-        event_del(wev);
-        event_free(wev);
-    }
-
-    if (sev) {
-        event_del(sev);
-        event_free(sev);
-    }
-
-    if (b) {
-        event_base_free(b);
-    }
 }
 
 void WebSocketContext::setOpenCallback(OpenCallback cb) {
@@ -119,38 +102,45 @@ void WebSocketContext::setBinaryCallback(BinaryCallback cb) {
     on_binary = std::move(cb);
 }
 
-void WebSocketContext::libeventThreads() {
-    std::call_once(g_evthread_once, []() {
-        evthread_use_pthreads();
-    });
-}
-
 void WebSocketContext::start() {
     auto self = shared_from_this();
-
-    libeventThreads();
-
+    std::lock_guard<std::mutex> lock(lifecycle_mutex);
+    if (stop_requested.load() || !completed) return;
+    auto& w = WebSocketEventLoopPool::instance().acquire();
+    completed = false;
     connection_state.store(ConnectionState::CONNECTING, std::memory_order_release);
-    event_thread = std::thread([self]() {
-        self->run();
-        self->connection_state.store(ConnectionState::DISCONNECTED, std::memory_order_release);
-    });
-}
-
-void WebSocketContext::setEventThreadId() {
-    std::lock_guard<std::mutex> lock(event_tid_mutex);
-    event_tid = std::this_thread::get_id();
+    worker.store(&w, std::memory_order_release);
+    if (!w.post([self] {
+        self->keep_alive = self;
+        if (!self->stop_requested.load()) self->run();
+        if (!self->running.load()) self->finish();
+    })) {
+        completed = true;
+        connection_state.store(ConnectionState::DISCONNECTED);
+        worker.store(nullptr);
+    }
 }
 
 bool WebSocketContext::isEventThread() const {
-    std::lock_guard<std::mutex> lock(event_tid_mutex);
-    return std::this_thread::get_id() == event_tid;
+    auto* w = worker.load(std::memory_order_acquire);
+    return w && w->isCurrentThread();
+}
+
+void WebSocketContext::finish() {
+    auto self = shared_from_this();
+    connection_state.store(ConnectionState::DISCONNECTED, std::memory_order_release);
+    stop_requested.store(true, std::memory_order_release);
+    cleanup();
+    {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex);
+        worker.store(nullptr, std::memory_order_release);
+        completed = true;
+    }
+    lifecycle_cv.notify_all();
+    keep_alive.reset();
 }
 
 void WebSocketContext::run() {
-
-	setEventThreadId();
-
     if (!_cfg.url_valid) {
         connection_state.store(
             ConnectionState::FAILED,
@@ -227,25 +217,13 @@ void WebSocketContext::run() {
 
     connection_state.store(ConnectionState::CONNECTING, std::memory_order_release);
 
-    base = event_base_new();
-    if (!base) {
-        log_error("Failed to create event_base");
-        sendError(ErrorCode::IO, "Failed to create event_base");
-        return;
-    }
-
-    dns_base = evdns_base_new(base, 1);
-    if (!dns_base) {
-        log_error("Failed to create DNS base");
-        sendError(ErrorCode::IO, "Failed to create DNS base");
-        event_base_free(base);
-        base = nullptr;
-        return;
-    }
+    auto* w = worker.load(std::memory_order_acquire);
+    base = w->base();
+    dns_base = w->dns();
 
     if (_cfg.secure) {
 #ifdef USE_TLS
-        _bev = bufferevent_openssl_socket_new(base, -1, ssl, BUFFEREVENT_SSL_CONNECTING, BEV_OPT_CLOSE_ON_FREE | BEV_OPT_DEFER_CALLBACKS | BEV_OPT_THREADSAFE);
+        _bev = bufferevent_openssl_socket_new(base, -1, ssl, BUFFEREVENT_SSL_CONNECTING, BEV_OPT_CLOSE_ON_FREE | BEV_OPT_DEFER_CALLBACKS);
         if (!_bev) {
             log_error("Failed to create secure bufferevent");
             SSL_free(ssl); // because _bev didn't take ownership.
@@ -255,7 +233,7 @@ void WebSocketContext::run() {
         }
 #endif
     } else {
-        _bev = bufferevent_socket_new(base, -1, BEV_OPT_CLOSE_ON_FREE | BEV_OPT_DEFER_CALLBACKS | BEV_OPT_THREADSAFE);
+        _bev = bufferevent_socket_new(base, -1, BEV_OPT_CLOSE_ON_FREE | BEV_OPT_DEFER_CALLBACKS);
         if (!_bev) {
             log_error("Failed to create bufferevent");
             sendError(ErrorCode::IO, "Failed to create bufferevent");
@@ -264,33 +242,7 @@ void WebSocketContext::run() {
         }
     }
     
-    event* wev = event_new(base, -1, 0, &WebSocketContext::wakeupCallback, this);
-    event* sev = event_new(base, -1, EV_PERSIST, &WebSocketContext::sendCallback, this);
-
-    {
-        std::lock_guard<std::mutex> lk(base_mutex);
-        wakeup_event = wev;
-        send_event   = sev;
-    }
-
-    if (wev) event_add(wev, nullptr);
-    else { log_error("Failed to create wakeup_event"); cleanup(); return; }
-    
-    if (sev) event_add(sev, nullptr);
-    else { log_error("Failed to create send_event"); cleanup(); return; }
-
-    /*
-    * stop() may have been called before wakeup_event existed.
-    * In that case requestWakeup() could not notify this thread.
-    */
-    if (stop_requested.load(std::memory_order_acquire)) {
-        connection_state.store(
-            ConnectionState::DISCONNECTED,
-            std::memory_order_release
-        );
-        cleanup();
-        return;
-    }
+    if (stop_requested.load(std::memory_order_acquire)) return;
 
     struct timeval timeout;
     timeout.tv_sec = _cfg.connection_timeout;
@@ -298,7 +250,7 @@ void WebSocketContext::run() {
     
 
     timeout_event = event_new(base, -1, 0, timeoutCallback, this);
-    event_add(timeout_event, &timeout);
+    if (!timeout_event || event_add(timeout_event, &timeout) != 0) return;
     
 
     if (_cfg.ping_interval > 0) {
@@ -307,7 +259,7 @@ void WebSocketContext::run() {
   	    tv.tv_usec = 0;
 
         ping_event = event_new(base, -1, EV_PERSIST, pingCallback, this);
-        evtimer_add(ping_event, &tv);
+        if (!ping_event || evtimer_add(ping_event, &tv) != 0) return;
     }
 
     bufferevent_setcb(_bev, &WebSocketContext::readCallback, /*writeCallback*/nullptr, &WebSocketContext::eventCallback, this);
@@ -322,35 +274,29 @@ void WebSocketContext::run() {
     }
 
     running.store(true, std::memory_order_release);
-    event_base_dispatch(base);
-
-    log_debug("event loop exited, proceeding to cleanup()");
-    running.store(false, std::memory_order_release);
-
-    cleanup();
 }
 
 void WebSocketContext::stop() {
     stop_requested.store(true, std::memory_order_release);
-
-    requestWakeup();
-
-    const bool on_event_thread = isEventThread();
-
-    if (event_thread.joinable()) {
-        if (!on_event_thread) {
-            event_thread.join();
-        } else {
-            event_thread.detach();
-        }
-    }
+    std::unique_lock<std::mutex> lock(lifecycle_mutex);
+    if (completed) return;
+    auto* w = worker.load(std::memory_order_acquire);
+    auto self = shared_from_this();
+    if (w) w->post([self] {
+        if (self->running.load()) self->stopNow();
+    });
+    // Never block a reactor worker, including a different worker.
+    if (!WebSocketEventLoopPool::onWorkerThread())
+        lifecycle_cv.wait(lock, [this] { return completed; });
 }
 
 void WebSocketContext::stopNow() {
     auto st = connection_state.load(std::memory_order_acquire);
-    if (st == ConnectionState::DISCONNECTING || st == ConnectionState::DISCONNECTED) {
+    if (st == ConnectionState::DISCONNECTED) {
+        requestLoopExit();
         return;
     }
+    if (st == ConnectionState::DISCONNECTING) return;
 
     const bool can_handshake = upgraded.load(std::memory_order_acquire) && (_bev != nullptr);
 
@@ -405,23 +351,11 @@ void WebSocketContext::pingCallback(evutil_socket_t /*fd*/, short /*event*/, voi
     self->pings_outstanding++;
 }
 
-void WebSocketContext::wakeupCallback(evutil_socket_t, short, void* arg) {
-    auto* self = static_cast<WebSocketContext*>(arg);
-    if (!self->base) return;
-
-    // If shutdown was requested, initiate shutdown logic ONCE.
-    if (self->stop_requested.load(std::memory_order_acquire)) {
-        self->stopNow();     // does NOT necessarily exit loop immediately
-        return;              // do NOT flush app data on shutdown request
-    }
-
-    self->flushSendQueue();
-}
-
 void WebSocketContext::closeTimerCb(evutil_socket_t, short, void* arg) {
     auto* self = static_cast<WebSocketContext*>(arg);
     // If peer already replied with CLOSE, nothing to do.
     if (self->close_received) {
+        self->requestLoopExit();
         return;
     }
 
@@ -434,17 +368,6 @@ void WebSocketContext::closeTimerCb(evutil_socket_t, short, void* arg) {
     self->requestLoopExit();
 }
 
-void WebSocketContext::sendCallback(evutil_socket_t /*fd*/, short /*events*/, void* arg)
-{
-    auto* self = static_cast<WebSocketContext*>(arg);
-    if (!self || !self->base) return;
-
-    // Clear before draining: a producer arriving after the swap must
-    // be able to schedule another callback.
-    self->send_flush_pending.store(false, std::memory_order_release);
-    self->flushSendQueue();
-}
-
 void WebSocketContext::eventCallback(bufferevent* bev, short events, void* ctx) {
     auto* self = static_cast<WebSocketContext*>(ctx);
     self->handleEvent(bev, events);
@@ -455,38 +378,29 @@ void WebSocketContext::readCallback(bufferevent* bev, void* ctx) {
     self->handleRead(bev);
 }
 
-inline void WebSocketContext::requestWakeup() {
-    std::lock_guard<std::mutex> lk(base_mutex);
-    if (wakeup_event) event_active(wakeup_event, 0, 0);
-}
-
 inline void WebSocketContext::requestLoopExit() {
     stop_requested.store(true, std::memory_order_release);
-
-    // If we're already on the event thread, exit the loop immediately.
-    if (isEventThread() && base) {
-        timeval tv{0, 0};
-        event_base_loopexit(base, &tv);
-        return;
+    if (exit_pending.exchange(true)) return;
+    auto* w = worker.load(std::memory_order_acquire);
+    if (w) {
+        auto self = shared_from_this();
+        // Defer destruction until the current libevent callback returns.
+        w->post([self] { if (self->running.load()) self->finish(); });
     }
-
-    // Otherwise, wake the event thread so it can call loopexit.
-    requestWakeup();
 }
 
-inline void WebSocketContext::requestSendFlush()
-{
-    // if already scheduled, don't schedule again
-    if (send_flush_pending.exchange(true, std::memory_order_acq_rel))
-        return;
-
-    std::lock_guard<std::mutex> lk(base_mutex);
-    if (send_event) {
-        event_active(send_event, 0, 0);
-    } else {
-        // couldn't schedule, allow future attempts
-        send_flush_pending.store(false, std::memory_order_release);
+inline void WebSocketContext::requestSendFlush() {
+    if (send_flush_pending.exchange(true, std::memory_order_acq_rel)) return;
+    auto* w = worker.load(std::memory_order_acquire);
+    if (w) {
+        auto self = shared_from_this();
+        if (w->post([self] {
+            self->send_flush_pending.store(false, std::memory_order_release);
+            if (self->running.load() && !self->exit_pending.load())
+                self->flushSendQueue();
+        })) return;
     }
+    send_flush_pending.store(false, std::memory_order_release);
 }
 
 void WebSocketContext::armCloseTimer() {
@@ -495,7 +409,7 @@ void WebSocketContext::armCloseTimer() {
         close_timer = evtimer_new(base, &WebSocketContext::closeTimerCb, this);
     }
     timeval tv{1, 0}; // 1 second
-    evtimer_add(close_timer, &tv);
+    if (!close_timer || evtimer_add(close_timer, &tv) != 0) requestLoopExit();
 }
 
 void WebSocketContext::handleEvent(bufferevent* bev, short events) {
@@ -906,6 +820,7 @@ void WebSocketContext::flushSendQueue() {
     const bool can_send_app = (st == ConnectionState::CONNECTED);
 
     for (auto& p : local) {
+        if (exit_pending.load(std::memory_order_acquire)) break;
 
         if (p.type == Pending::Text) {
             if (!can_send_app) continue;
@@ -1129,17 +1044,15 @@ bool WebSocketContext::sendNow(const void* data, size_t length, MessageType type
         return false;
     }
 
-    send(output, data, length, type);
-
-    return true;
+    return send(output, data, length, type);
 }
 
-void WebSocketContext::send(evbuffer* buf, const void* raw_data, size_t raw_len, MessageType type) {
+bool WebSocketContext::send(evbuffer* buf, const void* raw_data, size_t raw_len, MessageType type) {
     const bool is_control_frame = (type == MessageType::CLOSE || type == MessageType::PING  || type == MessageType::PONG);
 
     if (is_control_frame && raw_len > 125) {
         log_error("Control frame too large (%zu bytes)", raw_len);
-        return;
+        return false;
     }
 
     const uint8_t* original_ptr = static_cast<const uint8_t*>(raw_data);
@@ -1176,11 +1089,49 @@ void WebSocketContext::send(evbuffer* buf, const void* raw_data, size_t raw_len,
     log_debug("send frame: b1=0x%02X b2=0x%02X len=%zu compress=%d\n",
               b1, b2, payload_len, do_compress);
 
-    // Assemble the entire frame before touching the output buffer.
-    static thread_local std::vector<uint8_t> frame;
     const size_t header_len = 2 + (payload_len <= 125 ? 0 : payload_len <= 65535 ? 2 : 8) + 4;
-    if (payload_len > frame.max_size() - header_len) return;
-    frame.resize(header_len + payload_len);
+    if (payload_len > static_cast<size_t>(std::numeric_limits<ev_ssize_t>::max()) - header_len)
+        return false;
+    const size_t total = header_len + payload_len;
+    uint8_t mask_key[4];
+#ifdef __linux__
+    // Kernel CSPRNG, amortized over 1024 independent frame keys per worker.
+    struct MaskPool { uint8_t bytes[4096]; size_t pos = sizeof(bytes); };
+    static thread_local MaskPool masks;
+    if (masks.pos == sizeof(masks.bytes)) {
+        size_t done = 0;
+        while (done < sizeof(masks.bytes)) {
+            const auto n = getrandom(masks.bytes + done, sizeof(masks.bytes) - done, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { log_error("WebSocket mask RNG failed"); return false; }
+            done += static_cast<size_t>(n);
+        }
+        masks.pos = 0;
+    }
+    std::memcpy(mask_key, masks.bytes + masks.pos, sizeof(mask_key));
+    masks.pos += sizeof(mask_key);
+#else
+    static thread_local std::random_device rd;
+    for (auto& byte : mask_key) byte = static_cast<uint8_t>(rd());
+#endif
+    // Plain Linux WS: bypass the write event for small frames when no
+    // earlier bytes are queued. TLS and large frames retain the evbuffer path.
+    evbuffer_iovec extent;
+    uint8_t* frame = nullptr;
+#ifdef __linux__
+    uint8_t direct_frame[4096];
+    const auto fd = (!_cfg.secure && _bev && upgraded.load(std::memory_order_acquire)
+                     && total <= sizeof(direct_frame) && evbuffer_get_length(buf) == 0)
+                    ? bufferevent_getfd(_bev) : -1;
+    if (fd >= 0) frame = direct_frame;
+#endif
+    if (!frame) {
+        if (evbuffer_reserve_space(buf, static_cast<ev_ssize_t>(total), &extent, 1) != 1) {
+            log_error("WebSocket output reservation failed");
+            return false;
+        }
+        frame = static_cast<uint8_t*>(extent.iov_base);
+    }
     frame[0] = b1;
     frame[1] = b2;
     size_t pos = 2;
@@ -1192,15 +1143,40 @@ void WebSocketContext::send(evbuffer* buf, const void* raw_data, size_t raw_len,
         for (int shift = 56; shift >= 0; shift -= 8)
             frame[pos++] = static_cast<uint8_t>(n >> shift);
     }
-    thread_local std::random_device rd;
-    const uint32_t mask32 = static_cast<uint32_t>(rd());
-    uint8_t mask_key[4];
-    std::memcpy(mask_key, &mask32, sizeof(mask_key));
-    std::memcpy(frame.data() + pos, mask_key, sizeof(mask_key));
+    std::memcpy(frame + pos, mask_key, sizeof(mask_key));
     pos += sizeof(mask_key);
     for (size_t i = 0; i < payload_len; ++i)
         frame[pos + i] = payload_ptr[i] ^ mask_key[i & 3];
-    evbuffer_add(buf, frame.data(), frame.size());
+#ifdef __linux__
+    if (fd >= 0) {
+        ssize_t written;
+        do {
+            written = ::send(fd, frame, total, MSG_DONTWAIT | MSG_NOSIGNAL);
+        } while (written < 0 && errno == EINTR);
+        if (written == static_cast<ssize_t>(total)) return true;
+        if (written < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            const int error = errno;
+            requestLoopExit();
+            sendError(ErrorCode::IO, std::string("WebSocket socket write failed: ") + std::strerror(error));
+            return false;
+        }
+        const size_t offset = written > 0 ? static_cast<size_t>(written) : 0;
+        // Preserve the exact serialized bytes (including the original mask).
+        // Subsequent frames must follow this suffix in the output queue.
+        if (evbuffer_add(buf, frame + offset, total - offset) != 0) {
+            requestLoopExit();
+            sendError(ErrorCode::IO, "WebSocket output fallback failed");
+            return false;
+        }
+        return true;
+    }
+#endif
+    extent.iov_len = total;
+    if (evbuffer_commit_space(buf, &extent, 1) != 0) {
+        log_error("WebSocket output commit failed");
+        return false;
+    }
+    return true;
 }
 
 void WebSocketContext::sendPing() {
