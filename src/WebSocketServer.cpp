@@ -89,6 +89,7 @@ struct WebSocketServer::Impl {
 		Impl* owner;
 		ConnectionId id;
 		bufferevent* bev;
+		std::chrono::steady_clock::time_point handshakeDeadline = std::chrono::steady_clock::time_point::max();
 		bool upgraded = false;
 		bool closing = false;
 		unsigned char fragmentedOpcode = 0;
@@ -127,7 +128,11 @@ struct WebSocketServer::Impl {
 		std::vector<Connection*> expired;
 		for (auto& entry : s->clients) {
 			Connection* c = entry.second.get();
-			if (!c->upgraded || c->closing) continue;
+			if (!c->upgraded) {
+				if (now >= c->handshakeDeadline) expired.push_back(c);
+				continue;
+			}
+			if (c->closing) continue;
 
 			if (c->awaitingPong) {
 				if (now >= c->pongDeadline) expired.push_back(c);
@@ -230,6 +235,9 @@ struct WebSocketServer::Impl {
 	std::map<ConnectionId, std::unique_ptr<Connection>> clients;
 	AuthCallback authenticate;
 	RequestAuthCallback authenticateRequest;
+	AcceptCallback acceptCallback;
+	std::size_t maxConnections = 0;
+	uint32_t handshakeTimeout = 15;
 	ConnectCallback connected;
 	MessageCallback message;
 	DisconnectCallback disconnected;
@@ -412,7 +420,7 @@ struct WebSocketServer::Impl {
 		int n;
 		while ((n = evbuffer_remove(bufferevent_get_input(bev), buf, sizeof(buf)))>0) {
 			c->pending.append(buf, static_cast<size_t>(n));
-			if (!c->upgraded && !handshake(c)) {
+			if (!c->upgraded && (std::chrono::steady_clock::now() >= c->handshakeDeadline || !handshake(c))) {
 				drop(c);
 				return;
 			}
@@ -432,8 +440,41 @@ struct WebSocketServer::Impl {
 		if (what & BEV_EVENT_CONNECTED) return;
 		if (what & (BEV_EVENT_EOF | BEV_EVENT_ERROR | BEV_EVENT_TIMEOUT)) drop(c);
 	}
-	static void accept(evconnlistener*, evutil_socket_t fd, sockaddr*, int, void* arg) {
+	static void accept(evconnlistener*, evutil_socket_t fd, sockaddr* address, int addressLen, void* arg) {
 		Impl* s = static_cast<Impl*>(arg);
+		const auto acceptedAt = std::chrono::steady_clock::now();
+		uint32_t deadlineSeconds;
+		try {
+			AcceptCallback admission;
+			{
+				std::lock_guard<std::mutex> lock(s->mutex);
+				if (s->stopRequested.load() || (s->maxConnections && s->clients.size() >= s->maxConnections)) {
+					evutil_closesocket(fd);
+					return;
+				}
+				admission = s->acceptCallback;
+				deadlineSeconds = s->handshakeTimeout;
+			}
+			if (admission) {
+				char ip[64] = {};
+				const void* raw = nullptr;
+				int family = AF_UNSPEC;
+				if (address && addressLen >= static_cast<int>(sizeof(sockaddr_in)) && address->sa_family == AF_INET) {
+					family = AF_INET;
+					raw = &reinterpret_cast<const sockaddr_in*>(address)->sin_addr;
+				} else if (address && addressLen >= static_cast<int>(sizeof(sockaddr_in6)) && address->sa_family == AF_INET6) {
+					family = AF_INET6;
+					raw = &reinterpret_cast<const sockaddr_in6*>(address)->sin6_addr;
+				}
+				if (!raw || !evutil_inet_ntop(family, raw, ip, sizeof(ip)) || !admission(ip)) {
+					evutil_closesocket(fd);
+					return;
+				}
+			}
+		} catch (...) {
+			evutil_closesocket(fd);
+			return;
+		}
 		bufferevent* bev = nullptr;
 #ifdef USE_TLS
 		if (s->tlsEnabled) {
@@ -464,6 +505,7 @@ struct WebSocketServer::Impl {
 			const ConnectionId id = s->nextId++;
 			std::unique_ptr<Connection> p(new Connection(s, id, bev));
 			c = p.get();
+			if (deadlineSeconds) c->handshakeDeadline = acceptedAt + std::chrono::seconds(deadlineSeconds);
 			s->clients[id] = std::move(p);
 		}
 		bufferevent_setcb(bev, &read, &written, &socketEvent, c);
@@ -720,4 +762,17 @@ void WebSocketServer::setAuthCallback(AuthCallback cb) {
 void WebSocketServer::setRequestAuthCallback(RequestAuthCallback cb) {
 	std::lock_guard<std::mutex> lock(impl_->mutex);
 	impl_->authenticateRequest = std::move(cb);
+}
+
+void WebSocketServer::setAcceptCallback(AcceptCallback cb) {
+	std::lock_guard<std::mutex> lock(impl_->mutex);
+	impl_->acceptCallback = std::move(cb);
+}
+void WebSocketServer::setMaxConnections(std::size_t limit) {
+	std::lock_guard<std::mutex> lock(impl_->mutex);
+	impl_->maxConnections = limit;
+}
+void WebSocketServer::setHandshakeTimeout(uint32_t seconds) {
+	std::lock_guard<std::mutex> lock(impl_->mutex);
+	impl_->handshakeTimeout = seconds;
 }

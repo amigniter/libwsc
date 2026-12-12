@@ -63,6 +63,8 @@ The worker count is shared across client connections using the pool; it is not a
 * Plain WS and TLS-enabled WSS listeners (`USE_TLS=ON` for TLS support).
 * Application-defined authentication during the HTTP upgrade: Bearer token or request-aware authentication using the request path and HTTP headers.
 * Connection, message and disconnection callbacks; text/binary `send()` and `broadcast()`.
+* Optional TCP admission callback and connection capacity limit (since v1.3.2).
+* Absolute TCP-to-WebSocket handshake deadline (default 15 seconds).
 * Automatic PING/PONG heartbeat (30-second interval / 10-second timeout).
 * Explicit `stop()` for shutdown (call outside server callbacks).
 
@@ -177,6 +179,21 @@ server.setRequestAuthCallback(
 When both callbacks are registered, the request-aware callback takes precedence, without fallback to the Bearer callback. Returning `false` or throwing an exception rejects the upgrade with HTTP 401. The path and headers references are valid only during the callback. Successful authentication does not guarantee that the WebSocket upgrade will complete.
 
 Token validation, authorization policy and credential management remain the responsibility of the application.
+
+### Server admission control (v1.3.2)
+
+Configure optional connection admission and resource limits before starting the listener:
+
+```cpp
+server.setMaxConnections(4096);
+server.setHandshakeTimeout(15);
+server.setAcceptCallback([](const std::string& remoteIp) {
+    // Apply application-specific admission policy.
+    return !remoteIp.empty();
+});
+```
+
+The callback receives the numeric peer IP address and runs before TLS allocation. Rejected connections are closed at the TCP level. The connection limit includes pending handshakes; zero means unlimited (the default). The absolute handshake deadline defaults to 15 seconds; zero disables the absolute deadline, not the existing inactivity timeout. Application-specific rate limiting remains the application's responsibility.
 
 See [Server documentation](docs/SERVER.md) for build instructions, TLS certificates, authentication, API usage and manual compilation of the [server example](examples/websocket_server.cpp). The example is not built automatically.
 

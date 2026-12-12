@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <map>
@@ -10,6 +11,7 @@
 class WebSocketServer {
 public:
 	using ConnectionId = uint64_t;
+	using AcceptCallback = std::function<bool(const std::string& remoteIp)>;
 	using ConnectCallback = std::function<void(ConnectionId)>;
 	using MessageCallback = std::function<void(ConnectionId, const std::string&, bool binary)>;
 	using AuthCallback = std::function<bool(const std::string& bearerToken)>;
@@ -61,6 +63,20 @@ public:
 	 *  A successful validation does not guarantee upgrade completion.
 	 */
 	void setRequestAuthCallback(RequestAuthCallback callback);
+
+	/** @brief Optional TCP admission callback, before TLS allocation. Numeric peer IP only.
+	 * False or an exception closes the socket. Runs on the server event loop; do not block.
+	 * An empty callback disables this check.
+	 */
+	void setAcceptCallback(AcceptCallback callback);
+
+	/** @brief Maximum accepted sockets including pending handshakes; zero means unlimited. */
+	void setMaxConnections(std::size_t limit);
+
+	/** @brief Absolute TCP-to-WebSocket handshake deadline in seconds; zero disables it.
+	 * Default 15 seconds. Applies to newly accepted sockets; checked by the heartbeat.
+	 */
+	void setHandshakeTimeout(uint32_t seconds);
 
 	/** @brief Register a callback invoked after a successful WebSocket upgrade. */
 	void onConnect(ConnectCallback callback);

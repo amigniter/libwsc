@@ -91,6 +91,45 @@ This example illustrates request inspection only. Production applications must i
 
 Existing applications using only `setAuthCallback()` require no changes.
 
+## Server admission control (v1.3.2)
+
+These optional server APIs apply to both WS and WSS listeners. Configure them before starting the listener.
+
+```cpp
+using AcceptCallback = std::function<bool(const std::string& remoteIp)>;
+
+void setAcceptCallback(AcceptCallback callback);
+void setMaxConnections(std::size_t limit);
+void setHandshakeTimeout(uint32_t seconds);
+```
+
+### TCP admission callback
+
+`setAcceptCallback()` registers an application-defined admission policy. The callback receives the numeric IPv4 or IPv6 peer address, without a DNS lookup. It runs on the server event loop before TLS allocation and must not block. Returning `false` or throwing an exception closes the TCP socket without an HTTP response. An empty callback disables this check (the default).
+
+The address identifies the immediate TCP peer, which may be a proxy or NAT gateway; it is not an authenticated user identity. Per-IP rate limiting and other admission policies are application responsibilities. Admission does not replace HTTP upgrade authentication.
+
+### Connection capacity
+
+`setMaxConnections()` limits accepted sockets, including connections that have not completed TLS or WebSocket authentication. The default is `0` (unlimited). New sockets exceeding the limit are closed. Closing an existing connection releases capacity; lowering the limit does not evict existing connections.
+
+### Absolute handshake deadline
+
+`setHandshakeTimeout()` sets the absolute TCP-to-WebSocket handshake deadline in seconds for newly accepted sockets. The default is `15`. The deadline is independent of incoming activity and is checked by the periodic heartbeat timer, so closure may occur up to approximately one timer interval later under normal scheduling. Setting it to `0` disables the absolute deadline but leaves the existing inactivity timeout in place. Upgraded WebSocket connections are not subject to this handshake deadline.
+
+### Example
+
+```cpp
+server.setMaxConnections(4096);
+server.setHandshakeTimeout(15);
+server.setAcceptCallback([](const std::string& remoteIp) {
+    // Replace with a nonblocking application admission policy.
+    return !remoteIp.empty();
+});
+```
+
+The example values are illustrative, not universal deployment limits. Configure capacity according to available resources and expected concurrency. These APIs do not change the WebSocket client implementation.
+
 ## Server API
 
 ```cpp
