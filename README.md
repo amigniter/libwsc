@@ -61,7 +61,7 @@ The worker count is shared across client connections using the pool; it is not a
 
 * Optional server build (`LIBWSC_BUILD_SERVER=ON`); the client-only build remains the default.
 * Plain WS and TLS-enabled WSS listeners (`USE_TLS=ON` for TLS support).
-* Bearer token authentication during the HTTP upgrade, before a client is accepted.
+* Application-defined authentication during the HTTP upgrade: Bearer token or request-aware authentication using the request path and HTTP headers.
 * Connection, message and disconnection callbacks; text/binary `send()` and `broadcast()`.
 * Automatic PING/PONG heartbeat (30-second interval / 10-second timeout).
 * Explicit `stop()` for shutdown (call outside server callbacks).
@@ -157,9 +157,26 @@ int main() {
 
 ## WebSocket server
 
-Since v1.2.0, libwsc includes an optional asynchronous WebSocket server supporting WS/WSS, Bearer authentication, automatic PING/PONG heartbeat, and text/binary messaging.
+Since v1.2.0, libwsc includes an optional asynchronous WebSocket server supporting WS/WSS, application-defined authentication, automatic PING/PONG heartbeat, and text/binary messaging.
 
-Enable the server with `LIBWSC_BUILD_SERVER=ON` and TLS support with `USE_TLS=ON`. The server requires an application-provided authentication callback; libwsc extracts the Bearer token but does not decide how it is validated.
+Enable the server with `LIBWSC_BUILD_SERVER=ON` and TLS support with `USE_TLS=ON`. The server requires an application-provided authentication callback. Two authentication APIs are available:
+
+* `setAuthCallback()` — receives the extracted Bearer token, preserving the existing API.
+* `setRequestAuthCallback()` — receives the connection ID, request path (including the query string), and HTTP headers with lowercase names. It supports application-defined authentication without requiring a Bearer header.
+
+```cpp
+server.setRequestAuthCallback(
+    [](WebSocketServer::ConnectionId id,
+       const std::string& path,
+       const WebSocketServer::Headers& headers) -> bool {
+        // Apply application-specific authentication policy here.
+        return false; // Deny by default.
+    });
+```
+
+When both callbacks are registered, the request-aware callback takes precedence, without fallback to the Bearer callback. Returning `false` or throwing an exception rejects the upgrade with HTTP 401. The path and headers references are valid only during the callback. Successful authentication does not guarantee that the WebSocket upgrade will complete.
+
+Token validation, authorization policy and credential management remain the responsibility of the application.
 
 See [Server documentation](docs/SERVER.md) for build instructions, TLS certificates, authentication, API usage and manual compilation of the [server example](examples/websocket_server.cpp). The example is not built automatically.
 

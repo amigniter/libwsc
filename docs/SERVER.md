@@ -1,6 +1,6 @@
 # WebSocket Server
 
-`libwsc` v1.2.0 provides an optional C++11 WebSocket server built on libevent. It supports plain WebSocket (WS), TLS-protected WebSocket (WSS), Bearer authentication during the HTTP upgrade, text/binary messaging and automatic PING/PONG heartbeat (30-second interval, 10-second timeout).
+Since v1.2.0, `libwsc` provides an optional C++11 WebSocket server built on libevent. It supports plain WebSocket (WS), TLS-protected WebSocket (WSS), application-defined authentication during the HTTP upgrade, text/binary messaging and automatic PING/PONG heartbeat (30-second interval, 10-second timeout).
 
 The client library remains available independently. Server support is **disabled by default**.
 
@@ -32,15 +32,19 @@ chmod 600 server.key
 
 Use the resulting paths with `listenTLS(address, port, certFile, keyFile)`. A self-signed certificate is not trusted by clients automatically; use a certificate issued by a trusted CA (with the correct hostname) for production. Protect the private key and never commit certificates' private keys or production credentials to Git. The `-nodes` option creates an unencrypted key for unattended local testing; protect production keys appropriately.
 
-## Bearer authentication
+## Authentication
 
-An authentication callback **must be registered before** `listen()` or `listenTLS()`. Without one, the server refuses to start. During the WebSocket HTTP upgrade, the server reads:
+At least one authentication callback must be registered before starting either listener.
+
+### Bearer authentication (legacy API)
+
+When only `setAuthCallback()` is registered, the server reads the following header during the WebSocket HTTP upgrade:
 
 ```http
 Authorization: Bearer <token>
 ```
 
-It passes the extracted token to `setAuthCallback()`. Missing or invalid tokens receive HTTP **401 Unauthorized**; accepted tokens allow the upgrade to proceed.
+It passes the extracted nonempty token to the registered callback. Missing or invalid tokens receive HTTP **401 Unauthorized**; accepted tokens allow the upgrade to proceed.
 
 **Token generation, secure storage, validation, revocation and expiration are entirely application responsibilities.** `libwsc` does not implement SHA-256 verification, JWT validation or any other token policy. The callback below uses a literal token **only for illustration**; real applications should use a secure verification mechanism and avoid hardcoded secrets.
 
@@ -51,6 +55,41 @@ server.setAuthCallback([](const std::string& token) {
 ```
 
 Use **WSS** whenever Bearer tokens cross untrusted networks. WS sends headers without transport encryption.
+
+### Request-based authentication
+
+`setRequestAuthCallback()` provides access to the HTTP request during the WebSocket upgrade, including requests without an Authorization header.
+
+```cpp
+using Headers = std::map<std::string, std::string>;
+using RequestAuthCallback = std::function<bool(
+    ConnectionId, const std::string&, const Headers&)>;
+```
+
+The callback receives the connection ID, request path (including the query string), and HTTP headers with lowercase names. The path and header references are valid only during the callback.
+
+```cpp
+server.setRequestAuthCallback(
+    [](WebSocketServer::ConnectionId id,
+       const std::string& path,
+       const WebSocketServer::Headers& headers) -> bool {
+        (void)id;
+        const auto origin = headers.find("origin");
+        return path == "/connect?token=local-demo-token" &&
+               origin != headers.end() &&
+               origin->second == "https://example.com";
+    });
+```
+
+This example illustrates request inspection only. Production applications must implement secure token validation and any required query parsing, expiration, replay protection and authorization. Origin validation is not a substitute for authentication. Avoid logging URLs containing credentials and use WSS over untrusted networks.
+
+* The request callback can be registered independently of the legacy Bearer callback.
+* If both callbacks are registered, the request callback takes precedence. Rejection does not fall back to the Bearer callback.
+* Returning `true` allows the upgrade to proceed; returning `false` or throwing an exception results in HTTP **401 Unauthorized**.
+* Authentication runs before `onConnect()`. Successful authentication does not guarantee that the upgrade completes; applications must not rely on `onDisconnect()` to clean up state created for a request that never completes the upgrade.
+* Keep authentication callbacks nonblocking. The library does not implement application-specific authentication or authorization policies.
+
+Existing applications using only `setAuthCallback()` require no changes.
 
 ## Server API
 

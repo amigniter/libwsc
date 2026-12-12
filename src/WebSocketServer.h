@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <map>
 #include <string>
 
 /** @brief Standalone WebSocket server with optional TLS, bearer authentication, and automatic PING/PONG heartbeat (30s/10s). */
@@ -12,6 +13,8 @@ public:
 	using ConnectCallback = std::function<void(ConnectionId)>;
 	using MessageCallback = std::function<void(ConnectionId, const std::string&, bool binary)>;
 	using AuthCallback = std::function<bool(const std::string& bearerToken)>;
+	using Headers = std::map<std::string, std::string>;
+	using RequestAuthCallback = std::function<bool(ConnectionId, const std::string& path, const Headers& headers)>;
 	using DisconnectCallback = std::function<void(ConnectionId)>;
 
 	WebSocketServer();
@@ -51,6 +54,13 @@ public:
 	 * Token validation and storage are application responsibilities.
 	 */
 	void setAuthCallback(AuthCallback callback);
+
+	/** @brief Register a pre-upgrade request validator. Takes precedence over Bearer validation.
+	 *  Path includes the query string; header names are lowercase. References are valid
+	 *  only during the callback. False or an exception rejects the request with HTTP 401.
+	 *  A successful validation does not guarantee upgrade completion.
+	 */
+	void setRequestAuthCallback(RequestAuthCallback callback);
 
 	/** @brief Register a callback invoked after a successful WebSocket upgrade. */
 	void onConnect(ConnectCallback callback);

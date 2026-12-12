@@ -229,6 +229,7 @@ struct WebSocketServer::Impl {
 	ConnectionId nextId = 1;
 	std::map<ConnectionId, std::unique_ptr<Connection>> clients;
 	AuthCallback authenticate;
+	RequestAuthCallback authenticateRequest;
 	ConnectCallback connected;
 	MessageCallback message;
 	DisconnectCallback disconnected;
@@ -276,9 +277,11 @@ struct WebSocketServer::Impl {
 		const std::string key = headers["sec-websocket-key"];
 		if (!token(headers["connection"],"upgrade") || lower(headers["upgrade"]) !="websocket"|| headers["sec-websocket-version"] !="13"|| key.size() != 24 || base64_decode(key).size() != 16)return false;
 		AuthCallback auth;
+		RequestAuthCallback requestAuth;
 		{
 			std::lock_guard<std::mutex> lock(c->owner->mutex);
 			auth = c->owner->authenticate;
+			requestAuth = c->owner->authenticateRequest;
 		}
 		const auto authorization = headers.find("authorization");
 		std::string bearer;
@@ -290,13 +293,12 @@ struct WebSocketServer::Impl {
 			}
 		}
 		bool authorized = false;
-		if (auth && !bearer.empty()) {
-			try {
-				authorized = auth(bearer);
-			}
-			catch (...) {
-				authorized = false;
-			}
+		try {
+			if (requestAuth) authorized = requestAuth(c->id, path, headers);
+			else if (auth && !bearer.empty()) authorized = auth(bearer);
+		}
+		catch (...) {
+			authorized = false;
 		}
 		if (!authorized) {
 			static const char unauthorized[] ="HTTP/1.1 401 Unauthorized\r\n""Connection: close\r\n""WWW-Authenticate: Bearer\r\n""Content-Length: 0\r\n\r\n";
@@ -483,7 +485,7 @@ WebSocketServer::~WebSocketServer() {
 bool WebSocketServer::listen(const std::string& address, uint16_t port) {
 	std::lock_guard<std::mutex> life(impl_->lifecycleMutex);
 	std::lock_guard<std::mutex> lock(impl_->mutex);
-	if (impl_->worker.joinable() || impl_->running || !impl_->authenticate)return false;
+	if (impl_->worker.joinable() || impl_->running || (!impl_->authenticate && !impl_->authenticateRequest))return false;
 	impl_->tlsEnabled = false;
 	static const bool ready = WebSocketEventLoopPool::initializeThreads();
 	if (!ready)return false;
@@ -551,7 +553,7 @@ bool WebSocketServer::listen(const std::string& address, uint16_t port) {
 bool WebSocketServer::listenTLS(const std::string& address, uint16_t port, const std::string& certFile, const std::string& keyFile) {
 	std::lock_guard<std::mutex> life(impl_->lifecycleMutex);
 	std::lock_guard<std::mutex> lock(impl_->mutex);
-	if (impl_->worker.joinable() || impl_->running || !impl_->authenticate)return false;
+	if (impl_->worker.joinable() || impl_->running || (!impl_->authenticate && !impl_->authenticateRequest))return false;
 #ifndef USE_TLS
 	(void)address;
 	(void)port;
@@ -713,4 +715,9 @@ void WebSocketServer::onDisconnect(DisconnectCallback cb) {
 void WebSocketServer::setAuthCallback(AuthCallback cb) {
 	std::lock_guard<std::mutex> lock(impl_->mutex);
 	impl_->authenticate = std::move(cb);
+}
+
+void WebSocketServer::setRequestAuthCallback(RequestAuthCallback cb) {
+	std::lock_guard<std::mutex> lock(impl_->mutex);
+	impl_->authenticateRequest = std::move(cb);
 }
