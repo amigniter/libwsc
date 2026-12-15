@@ -10,14 +10,21 @@ After setting up your URL and callbacks, you can tweak these behaviors before ca
   ```
 
 - **Ping interval**  
-  Disabled by default.
+  The interval is specified in seconds. The default is `0` (automatic pings disabled). Negative values are ignored.
 
   ```cpp
   client.setPingInterval(3);
   ```
 
+- **Maximum missed pongs (since v1.3.3)**
+  The default is `2`. If the configured number of pings remains unanswered at the next heartbeat check, the client reports `PING_TIMEOUT` and closes the connection. Receiving a pong resets the counter. Values below `1` are ignored. This option applies only when automatic pings are enabled.
+
+  ```cpp
+  client.setMaxMissedPongs(2);
+  ```
+
 - **Connection timeout**  
-  Default is 2s. You can tweak it by using:
+  The default is `1` second. Since v1.3.3, setting the timeout to `0` disables the connection timer. Negative values are ignored.
 
   ```cpp
   client.setConnectionTimeout(3);
@@ -44,7 +51,7 @@ After setting up your URL and callbacks, you can tweak these behaviors before ca
   tls.caFile                  = "NONE";               // disable peer verification
   tls.ciphers                 = WebSocketTLSOptions::getDefaultCiphers();
   tls.disableHostnameValidation = true;
-  client.setTlsOptions(tls);
+  client.setTLSOptions(tls);
   ```
 
-  - Setting `tls.caFile = "NONE"` alone is enough to disable peer verification, and that all other fields will fall back to their defaults.
+  - Disabling certificate or hostname verification is intended for local testing only. Use trusted certificates and hostname verification in production. Unmodified TLS options retain their defaults.

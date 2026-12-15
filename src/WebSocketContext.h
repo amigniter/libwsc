@@ -73,6 +73,7 @@ public:
         WebSocketTLSOptions tls;
         bool compression_requested;
         bool url_valid = false;
+        int max_missed_pongs = 2;
     };
 
     explicit WebSocketContext(const Config& cfg);
@@ -225,7 +226,6 @@ private:
 
     // Ping liveness
     int pings_outstanding = 0;
-    static constexpr int MAX_MISSED_PONGS = 2;
 
     // Sender
     std::atomic_bool send_flush_pending{false};

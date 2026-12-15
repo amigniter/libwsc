@@ -57,6 +57,18 @@ Valid worker counts range from 1 to 64. The method returns `false` if the count 
 
 The worker count is shared across client connections using the pool; it is not a per-connection setting. Choose the count according to the workload, callback processing cost and available CPU resources. This setting does not configure the WebSocket server's event loop.
 
+### Client transport settings (v1.3.3)
+
+Configure these settings before `connect()`:
+
+```cpp
+client.setConnectionTimeout(10); // seconds; default 1
+client.setPingInterval(10);      // seconds; default 0 (disabled)
+client.setMaxMissedPongs(2);     // default 2
+```
+
+A connection timeout of `0` disables the connection timer. A ping interval of `0` disables automatic client pings. The missed-pong limit controls how many unanswered pings are tolerated before a subsequent heartbeat check reports a ping timeout. Negative timeout or interval values and missed-pong limits below 1 are ignored. Disabling automatic pings does not disable responses to peer PING frames.
+
 ### WebSocket server (since v1.2.0)
 
 * Optional server build (`LIBWSC_BUILD_SERVER=ON`); the client-only build remains the default.
@@ -64,8 +76,9 @@ The worker count is shared across client connections using the pool; it is not a
 * Application-defined authentication during the HTTP upgrade: Bearer token or request-aware authentication using the request path and HTTP headers.
 * Connection, message and disconnection callbacks; text/binary `send()` and `broadcast()`.
 * Optional TCP admission callback and connection capacity limit (since v1.3.2).
-* Absolute TCP-to-WebSocket handshake deadline (default 15 seconds).
-* Automatic PING/PONG heartbeat (30-second interval / 10-second timeout).
+* Configurable TCP-to-WebSocket handshake timeout (default 15 seconds).
+* Configurable listen backlog and automatic PING/PONG heartbeat (since v1.3.3; defaults: backlog 128, ping interval 30 seconds, pong timeout 10 seconds).
+* Graceful per-connection server-side `disconnect()` (since v1.3.3).
 * Explicit `stop()` for shutdown (call outside server callbacks).
 
 ## Requirements
@@ -193,7 +206,22 @@ server.setAcceptCallback([](const std::string& remoteIp) {
 });
 ```
 
-The callback receives the numeric peer IP address and runs before TLS allocation. Rejected connections are closed at the TCP level. The connection limit includes pending handshakes; zero means unlimited (the default). The absolute handshake deadline defaults to 15 seconds; zero disables the absolute deadline, not the existing inactivity timeout. Application-specific rate limiting remains the application's responsibility.
+The callback receives the numeric peer IP address and runs before TLS allocation. Rejected connections are closed at the TCP level. The connection limit includes pending handshakes; zero means unlimited (the default). The absolute handshake deadline defaults to 15 seconds; since v1.3.3, zero disables both the absolute deadline and the handshake inactivity timeout. Application-specific rate limiting remains the application's responsibility.
+
+### Server transport settings and disconnect (v1.3.3)
+
+Configure before `listen()` or `listenTLS()`:
+
+```cpp
+server.setListenBacklog(128);
+server.setHandshakeTimeout(15);
+server.setPingInterval(30);
+server.setPongTimeout(10);
+```
+
+All timeout and interval values are in seconds. Setting the server ping interval to `0` disables active server pings, but not responses to incoming pings or handshake and close deadline checks. Backlog and pong timeout must be positive. The effective TCP backlog is subject to operating system limits and is independent of `setMaxConnections()`.
+
+Use `server.disconnect(id)` to schedule graceful closure of an individual connection. The method is thread-safe, including from callbacks. A successful return means the request was accepted, not that closure has completed. Upgraded connections receive Close code 1000; unresponsive peers are dropped after a bounded timeout.
 
 See [Server documentation](docs/SERVER.md) for build instructions, TLS certificates, authentication, API usage and manual compilation of the [server example](examples/websocket_server.cpp). The example is not built automatically.
 

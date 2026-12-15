@@ -1,6 +1,6 @@
 # WebSocket Server
 
-Since v1.2.0, `libwsc` provides an optional C++11 WebSocket server built on libevent. It supports plain WebSocket (WS), TLS-protected WebSocket (WSS), application-defined authentication during the HTTP upgrade, text/binary messaging and automatic PING/PONG heartbeat (30-second interval, 10-second timeout).
+Since v1.2.0, `libwsc` provides an optional C++11 WebSocket server built on libevent. It supports plain WebSocket (WS), TLS-protected WebSocket (WSS), application-defined authentication during the HTTP upgrade, text/binary messaging and automatic PING/PONG heartbeat (configurable since v1.3.3; defaults: 30-second interval, 10-second timeout).
 
 The client library remains available independently. Server support is **disabled by default**.
 
@@ -115,7 +115,7 @@ The address identifies the immediate TCP peer, which may be a proxy or NAT gatew
 
 ### Absolute handshake deadline
 
-`setHandshakeTimeout()` sets the absolute TCP-to-WebSocket handshake deadline in seconds for newly accepted sockets. The default is `15`. The deadline is independent of incoming activity and is checked by the periodic heartbeat timer, so closure may occur up to approximately one timer interval later under normal scheduling. Setting it to `0` disables the absolute deadline but leaves the existing inactivity timeout in place. Upgraded WebSocket connections are not subject to this handshake deadline.
+`setHandshakeTimeout()` sets the absolute TCP-to-WebSocket handshake deadline in seconds for newly accepted sockets. The default is `15`. The deadline is independent of incoming activity and is checked by the periodic maintenance timer, so closure may occur up to approximately one timer interval later under normal scheduling. Since v1.3.3, the configured value also controls the handshake inactivity timeout; setting it to `0` disables both handshake timeouts. Upgraded WebSocket connections are not subject to this handshake deadline.
 
 ### Example
 
@@ -129,6 +129,28 @@ server.setAcceptCallback([](const std::string& remoteIp) {
 ```
 
 The example values are illustrative, not universal deployment limits. Configure capacity according to available resources and expected concurrency. These APIs do not change the WebSocket client implementation.
+
+## Server transport settings (v1.3.3)
+
+Configure these settings before starting either the WS or WSS listener:
+
+```cpp
+server.setListenBacklog(128);
+server.setHandshakeTimeout(15);
+server.setPingInterval(30);
+server.setPongTimeout(10);
+```
+
+| Method | Default | Accepted values / behavior |
+| --- | --- | --- |
+| `setListenBacklog(int)` | 128 | Positive TCP listen backlog; effective size is subject to OS limits. |
+| `setHandshakeTimeout(uint32_t)` | 15 s | Zero disables both handshake timeouts. |
+| `setPingInterval(int)` | 30 s | Zero disables active server pings. Negative values are ignored. |
+| `setPongTimeout(int)` | 10 s | Positive deadline for receiving the matching PONG after a server PING. |
+
+Nonpositive backlog and pong timeout values are ignored. Backlog is not a concurrent connection limit; use `setMaxConnections()` for accepted socket capacity. Choose these settings according to workload, network conditions and resource limits.
+
+Disabling active server pings does not disable responses to incoming PING frames. The maintenance timer continues to enforce handshake and close deadlines independently of the heartbeat configuration. Disabling handshake timeouts is generally appropriate only in controlled environments with other admission safeguards.
 
 ## Server API
 
@@ -166,7 +188,17 @@ Use `listenTLS("127.0.0.1", 8443, "server.crt", "server.key")` instead of `liste
 
 The library supplies a `ConnectionId` to callbacks. It identifies the **current connection**, not a persistent user; it may change after reconnecting. Pass it to `send(id, payload, binary)` to reply to that connection. `send()` returns `false` if the connection is missing, the server is stopped or the queue is full. `broadcast(payload, binary)` sends to all connected clients. The default `binary` value is `false` for both methods.
 
-Call `stop()` **outside server callbacks**. The server handles heartbeat PING/PONG automatically.
+### Disconnecting an individual connection (v1.3.3)
+
+```cpp
+bool accepted = server.disconnect(id);
+```
+
+`disconnect()` schedules closure on the server event loop. It is thread-safe and may be called from server callbacks. It returns `false` if the server is not running or the connection is missing. A return value of `true` indicates acceptance of the request, not completion of the close handshake.
+
+For upgraded connections, the server initiates a WebSocket Close handshake with status code 1000 (normal closure). If the peer does not complete the handshake, the connection is dropped after a bounded close timeout (3 seconds, subject to maintenance timer scheduling). Connections that have not upgraded are closed without a WebSocket Close frame. `onDisconnect()` is invoked when an upgraded connection is removed. Pending application messages are not guaranteed to be delivered during closure.
+
+Call `stop()` **outside server callbacks** to shut down the entire server. The server handles heartbeat PING/PONG automatically according to its configuration.
 
 ## Standalone example
 

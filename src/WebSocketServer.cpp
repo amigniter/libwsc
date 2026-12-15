@@ -20,6 +20,7 @@
 #include <cctype>
 #include <cstring>
 #include <map>
+#include <set>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -92,6 +93,8 @@ struct WebSocketServer::Impl {
 		std::chrono::steady_clock::time_point handshakeDeadline = std::chrono::steady_clock::time_point::max();
 		bool upgraded = false;
 		bool closing = false;
+		bool closeReceived = false;
+		std::chrono::steady_clock::time_point closeDeadline;
 		unsigned char fragmentedOpcode = 0;
 		std::string fragmentedPayload;
 		std::string pending;
@@ -111,14 +114,17 @@ struct WebSocketServer::Impl {
 	mutable std::mutex mutex;
 	std::mutex lifecycleMutex;
 	std::deque<Pending> sendQueue;
+	std::set<ConnectionId> disconnectQueue;
 	size_t queuedBytes = 0;
 	event* sendEvent = nullptr;
 	event* heartbeatEvent = nullptr;
 	std::atomic<bool> stopRequested{false};
 	static constexpr size_t MAX_QUEUE_BYTES = 4*1024*1024;
 	static constexpr size_t MAX_OUTPUT_BYTES = 256*1024;
-	static constexpr int PING_INTERVAL_SECONDS = 30;
-	static constexpr int PONG_TIMEOUT_SECONDS = 10;
+	int pingInterval = 30;
+	int pongTimeout = 10;
+	int listenBacklog = 128;
+	bool configFrozen = false;
 
 	static void heartbeat(evutil_socket_t, short, void* arg) {
 		Impl* s = static_cast<Impl*>(arg);
@@ -128,11 +134,15 @@ struct WebSocketServer::Impl {
 		std::vector<Connection*> expired;
 		for (auto& entry : s->clients) {
 			Connection* c = entry.second.get();
+			if (c->closing) {
+				if (now >= c->closeDeadline) expired.push_back(c);
+				continue;
+			}
 			if (!c->upgraded) {
 				if (now >= c->handshakeDeadline) expired.push_back(c);
 				continue;
 			}
-			if (c->closing) continue;
+			if (s->pingInterval == 0) continue;
 
 			if (c->awaitingPong) {
 				if (now >= c->pongDeadline) expired.push_back(c);
@@ -152,7 +162,7 @@ struct WebSocketServer::Impl {
 				continue;
 			}
 			c->awaitingPong = true;
-			c->pongDeadline = now + std::chrono::seconds(PONG_TIMEOUT_SECONDS);
+			c->pongDeadline = now + std::chrono::seconds(s->pongTimeout);
 		}
 
 		// Defer removal until after iteration.
@@ -169,6 +179,7 @@ struct WebSocketServer::Impl {
 			{
 				std::lock_guard<std::mutex> lock(s->mutex);
 				s->sendQueue.clear();
+				s->disconnectQueue.clear();
 				s->queuedBytes = 0;
 				remaining.swap(s->clients);
 				cb = s->disconnected;
@@ -191,10 +202,20 @@ struct WebSocketServer::Impl {
 			return;
 		}
 		std::deque<Pending> local;
+		std::set<ConnectionId> disconnects;
 		{
 			std::lock_guard<std::mutex> lock(s->mutex);
 			local.swap(s->sendQueue);
+			disconnects.swap(s->disconnectQueue);
 			s->queuedBytes = 0;
+		}
+		for (ConnectionId id : disconnects) {
+			auto it = s->clients.find(id);
+			if (it != s->clients.end()) {
+				Connection* c = it->second.get();
+				if (!c->upgraded) drop(c);
+				else if (!c->closing && !beginClose(c, std::string("\x03\xe8", 2))) drop(c);
+			}
 		}
 		for (const auto& p : local) {
 			if (p.broadcast) {
@@ -253,6 +274,7 @@ struct WebSocketServer::Impl {
 			if (it == s->clients.end())return;
 			removed = std::move(it->second);
 			s->clients.erase(it);
+			s->disconnectQueue.erase(id);
 			cb = s->disconnected;
 		}
 		// Release the connection outside s->mutex to avoid lock inversion.
@@ -260,6 +282,23 @@ struct WebSocketServer::Impl {
 		bufferevent_setcb(removed->bev, nullptr, nullptr, nullptr, nullptr);
 		bufferevent_free(removed->bev);
 		if (upgraded && cb) cb(id);
+	}
+	static bool beginClose(Connection* c, const std::string& payload) {
+		c->closing = true;
+		c->closeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+		const std::string reply = frame(8, payload);
+		return bufferevent_write(c->bev, reply.data(), reply.size()) == 0;
+	}
+	static void finishClose(Connection* c) {
+#ifdef USE_TLS
+		if (c->owner->tlsEnabled) {
+			// Output is drained and the WS close handshake is complete.
+			// Best-effort nonblocking TLS close_notify; do not fake peer shutdown.
+			SSL* ssl = bufferevent_openssl_get_ssl(c->bev);
+			if (ssl) SSL_shutdown(ssl);
+		}
+#endif
+		drop(c);
 	}
 	static bool handshake(Connection* c) {
 		const size_t end = c->pending.find("\r\n\r\n");
@@ -313,6 +352,7 @@ struct WebSocketServer::Impl {
 			if (bufferevent_write(c->bev, unauthorized, sizeof(unauthorized)-1) != 0) return false;
 			c->pending.clear();
 			c->closing = true;
+			c->closeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
 			bufferevent_disable(c->bev, EV_READ);
 			return true;
 			// Close after the response is flushed.
@@ -321,7 +361,7 @@ struct WebSocketServer::Impl {
 		if (bufferevent_write(c->bev, reply.data(), reply.size()) != 0)return false;
 		c->pending.erase(0, end+4);
 		c->upgraded = true;
-		c->nextPing = std::chrono::steady_clock::now() + std::chrono::seconds(PING_INTERVAL_SECONDS);
+		c->nextPing = std::chrono::steady_clock::now() + std::chrono::seconds(c->owner->pingInterval);
 		bufferevent_set_timeouts(c->bev, nullptr, nullptr);
 		ConnectCallback cb;
 		{
@@ -358,9 +398,9 @@ struct WebSocketServer::Impl {
 				if (len <= 65535)return false;
 			}
 			if (len>MAX_MESSAGE || (opcode >= 8 && len>125))return false;
-			if (opcode == 0 && c->fragmentedOpcode == 0)return false;
-			if ((opcode == 1 || opcode == 2) && c->fragmentedOpcode != 0)return false;
-			if (opcode<8 && len>MAX_MESSAGE-c->fragmentedPayload.size())return false;
+			if (!c->closing && opcode == 0 && c->fragmentedOpcode == 0)return false;
+			if (!c->closing && (opcode == 1 || opcode == 2) && c->fragmentedOpcode != 0)return false;
+			if (!c->closing && opcode<8 && len>MAX_MESSAGE-c->fragmentedPayload.size())return false;
 			if (b.size()<pos+4+static_cast<size_t>(len))return true;
 			const unsigned char* mask = reinterpret_cast<const unsigned char*>(b.data()+pos);
 			std::string payload = b.substr(pos+4, static_cast<size_t>(len));
@@ -368,12 +408,12 @@ struct WebSocketServer::Impl {
 			b.erase(0, pos+4+static_cast<size_t>(len));
 			if (opcode == 8) {
 				if (payload.size() == 1)return false;
-				const std::string reply = frame(8, payload);
-				if (bufferevent_write(c->bev, reply.data(), reply.size()) != 0)return false;
-				c->closing = true;
+				if (!c->closing && !beginClose(c, payload)) return false;
+				c->closeReceived = true;
 				bufferevent_disable(c->bev, EV_READ);
 				return true;
 			}
+			if (c->closing) continue;
 			if (opcode == 9) {
 				const std::string pong = frame(10, payload);
 				if (bufferevent_write(c->bev, pong.data(), pong.size()) != 0)return false;
@@ -383,7 +423,7 @@ struct WebSocketServer::Impl {
 				if (c->awaitingPong && payload == c->pingPayload) {
 					c->awaitingPong = false;
 					c->pingPayload.clear();
-					c->nextPing = std::chrono::steady_clock::now() + std::chrono::seconds(PING_INTERVAL_SECONDS);
+					c->nextPing = std::chrono::steady_clock::now() + std::chrono::seconds(c->owner->pingInterval);
 				}
 				continue;
 			}
@@ -412,7 +452,10 @@ struct WebSocketServer::Impl {
 	}
 	static void written(bufferevent*, void* arg) {
 		Connection* c = static_cast<Connection*>(arg);
-		if (c->closing && evbuffer_get_length(bufferevent_get_output(c->bev)) == 0)drop(c);
+		if (c->closing && evbuffer_get_length(bufferevent_get_output(c->bev)) == 0) {
+			if (!c->upgraded) drop(c);
+			else if (c->closeReceived) finishClose(c);
+		}
 	}
 	static void read(bufferevent* bev, void* arg) {
 		Connection* c = static_cast<Connection*>(arg);
@@ -424,11 +467,15 @@ struct WebSocketServer::Impl {
 				drop(c);
 				return;
 			}
-			if (c->upgraded && !c->closing && !parse(c)) {
+			if (c->upgraded && !c->closeReceived && !parse(c)) {
 				drop(c);
 				return;
 			}
-			if (c->closing) return;
+			if (c->closeReceived) {
+				if (evbuffer_get_length(bufferevent_get_output(c->bev)) == 0) finishClose(c);
+				return;
+			}
+			if (c->closing && !c->upgraded) return;
 			if (c->pending.size()>MAX_MESSAGE+32) {
 				drop(c);
 				return;
@@ -509,15 +556,14 @@ struct WebSocketServer::Impl {
 			s->clients[id] = std::move(p);
 		}
 		bufferevent_setcb(bev, &read, &written, &socketEvent, c);
-		const timeval timeout = {15, 0};
-		bufferevent_set_timeouts(bev, &timeout, &timeout);
+		if (deadlineSeconds) {
+			const timeval timeout = {static_cast<decltype(timeval::tv_sec)>(deadlineSeconds), 0};
+			bufferevent_set_timeouts(bev, &timeout, &timeout);
+		}
 		bufferevent_enable(bev, EV_READ|EV_WRITE);
 	}
 };
 
-// C++11 requires out-of-class definitions for ODR-used constexpr members.
-constexpr int WebSocketServer::Impl::PING_INTERVAL_SECONDS;
-constexpr int WebSocketServer::Impl::PONG_TIMEOUT_SECONDS;
 
 WebSocketServer::WebSocketServer():impl_(new Impl) {
 }
@@ -537,7 +583,7 @@ bool WebSocketServer::listen(const std::string& address, uint16_t port) {
 	if (evutil_parse_sockaddr_port((address+":"+std::to_string(port)).c_str(), reinterpret_cast<sockaddr*>(&addr), &len) != 0)return false;
 	impl_->base = event_base_new();
 	if (!impl_->base)return false;
-	impl_->listener = evconnlistener_new_bind(impl_->base, &Impl::accept, impl_.get(), LEV_OPT_CLOSE_ON_FREE | LEV_OPT_REUSEABLE, 128, reinterpret_cast<sockaddr*>(&addr), len);
+	impl_->listener = evconnlistener_new_bind(impl_->base, &Impl::accept, impl_.get(), LEV_OPT_CLOSE_ON_FREE | LEV_OPT_REUSEABLE, impl_->listenBacklog, reinterpret_cast<sockaddr*>(&addr), len);
 	if (!impl_->listener) {
 		event_base_free(impl_->base);
 		impl_->base = nullptr;
@@ -574,11 +620,13 @@ bool WebSocketServer::listen(const std::string& address, uint16_t port) {
 		return false;
 	}
 	impl_->stopRequested = false;
+	impl_->configFrozen = true;
 	impl_->running = true;
 	try {
 		impl_->worker = std::thread([this] {event_base_dispatch(impl_->base); impl_->running = false; });
 	}
 	catch (...) {
+		impl_->configFrozen = false;
 		impl_->running = false;
 		event_free(impl_->heartbeatEvent);
 		impl_->heartbeatEvent = nullptr;
@@ -631,7 +679,7 @@ bool WebSocketServer::listenTLS(const std::string& address, uint16_t port, const
 		impl_->sslCtx = nullptr;
 		return false;
 	}
-	impl_->listener = evconnlistener_new_bind(impl_->base, &Impl::accept, impl_.get(), LEV_OPT_CLOSE_ON_FREE | LEV_OPT_REUSEABLE, 128, reinterpret_cast<sockaddr*>(&addr), len);
+	impl_->listener = evconnlistener_new_bind(impl_->base, &Impl::accept, impl_.get(), LEV_OPT_CLOSE_ON_FREE | LEV_OPT_REUSEABLE, impl_->listenBacklog, reinterpret_cast<sockaddr*>(&addr), len);
 	if (!impl_->listener) {
 		event_base_free(impl_->base);
 		impl_->base = nullptr;
@@ -674,11 +722,13 @@ bool WebSocketServer::listenTLS(const std::string& address, uint16_t port, const
 		return false;
 	}
 	impl_->stopRequested = false;
+	impl_->configFrozen = true;
 	impl_->running = true;
 	try {
 		impl_->worker = std::thread([this] {event_base_dispatch(impl_->base); impl_->running = false; });
 	}
 	catch (...) {
+		impl_->configFrozen = false;
 		impl_->running = false;
 		event_free(impl_->heartbeatEvent);
 		impl_->heartbeatEvent = nullptr;
@@ -730,6 +780,10 @@ void WebSocketServer::stop() {
 #endif
 	impl_->tlsEnabled = false;
 	impl_->stopRequested = false;
+	{
+		std::lock_guard<std::mutex> lock(impl_->mutex);
+		impl_->configFrozen = false;
+	}
 }
 bool WebSocketServer::isRunning()const {
 	return impl_->running.load();
@@ -738,6 +792,15 @@ bool WebSocketServer::send(ConnectionId id, const std::string& payload, bool bin
 	if (payload.size()>MAX_MESSAGE)return false;
 	return impl_->enqueue(id, frame(binary?2:1, payload), false);
 }
+bool WebSocketServer::disconnect(ConnectionId id) {
+	std::lock_guard<std::mutex> lock(impl_->mutex);
+	if (!impl_->running.load() || !impl_->sendEvent ||
+	    impl_->clients.find(id) == impl_->clients.end()) return false;
+	impl_->disconnectQueue.insert(id);
+	event_active(impl_->sendEvent, EV_TIMEOUT, 1);
+	return true;
+}
+
 void WebSocketServer::broadcast(const std::string& payload, bool binary) {
 	if (payload.size()>MAX_MESSAGE)return;
 	impl_->enqueue(0, frame(binary?2:1, payload), true);
@@ -775,4 +838,25 @@ void WebSocketServer::setMaxConnections(std::size_t limit) {
 void WebSocketServer::setHandshakeTimeout(uint32_t seconds) {
 	std::lock_guard<std::mutex> lock(impl_->mutex);
 	impl_->handshakeTimeout = seconds;
+}
+
+void WebSocketServer::setListenBacklog(int value) {
+	if (value <= 0) return;
+	std::lock_guard<std::mutex> lock(impl_->mutex);
+	if (impl_->configFrozen) return;
+	impl_->listenBacklog = value;
+}
+
+void WebSocketServer::setPingInterval(int value) {
+	if (value < 0) return;
+	std::lock_guard<std::mutex> lock(impl_->mutex);
+	if (impl_->configFrozen) return;
+	impl_->pingInterval = value;
+}
+
+void WebSocketServer::setPongTimeout(int value) {
+	if (value <= 0) return;
+	std::lock_guard<std::mutex> lock(impl_->mutex);
+	if (impl_->configFrozen) return;
+	impl_->pongTimeout = value;
 }

@@ -244,23 +244,25 @@ void WebSocketContext::run() {
     
     if (stop_requested.load(std::memory_order_acquire)) return;
 
-    struct timeval timeout;
-    timeout.tv_sec = _cfg.connection_timeout;
-    timeout.tv_usec = 0;
-    
+	if (_cfg.connection_timeout > 0) {
+		struct timeval timeout;
+		timeout.tv_sec = _cfg.connection_timeout;
+		timeout.tv_usec = 0;
 
-    timeout_event = event_new(base, -1, 0, timeoutCallback, this);
-    if (!timeout_event || event_add(timeout_event, &timeout) != 0) return;
-    
+		timeout_event = event_new(base, -1, 0, timeoutCallback, this);
+		if (!timeout_event || event_add(timeout_event, &timeout) != 0)
+			return;
+	}
 
-    if (_cfg.ping_interval > 0) {
-        struct timeval tv;
-	    tv.tv_sec = _cfg.ping_interval;
-  	    tv.tv_usec = 0;
+	if (_cfg.ping_interval > 0) {
+		struct timeval tv;
+		tv.tv_sec = _cfg.ping_interval;
+		tv.tv_usec = 0;
 
-        ping_event = event_new(base, -1, EV_PERSIST, pingCallback, this);
-        if (!ping_event || evtimer_add(ping_event, &tv) != 0) return;
-    }
+		ping_event = event_new(base, -1, EV_PERSIST, pingCallback, this);
+		if (!ping_event || evtimer_add(ping_event, &tv) != 0)
+			return;
+	}
 
     bufferevent_setcb(_bev, &WebSocketContext::readCallback, /*writeCallback*/nullptr, &WebSocketContext::eventCallback, this);
 
@@ -340,7 +342,7 @@ void WebSocketContext::pingCallback(evutil_socket_t /*fd*/, short /*event*/, voi
     }
 
     // Disconnect after too many unanswered pings.
-    if (self->pings_outstanding >= MAX_MISSED_PONGS) {
+    if (self->pings_outstanding >= self->_cfg.max_missed_pongs) {
         log_error("ping timeout: %d unanswered ping(s)", self->pings_outstanding);
         self->sendError(ErrorCode::PING_TIMEOUT, "Ping timeout (no pong)");
         self->connection_state.store(ConnectionState::DISCONNECTING, std::memory_order_release);

@@ -128,11 +128,15 @@ void WebSocketClient::setTLSOptions(const WebSocketTLSOptions& options) {
 }
 
 void WebSocketClient::setPingInterval(int interval) {
-    ping_interval = interval;
+    if (interval >= 0) ping_interval = static_cast<unsigned int>(interval);
 }
 
 void WebSocketClient::setConnectionTimeout(int timeout) {
-    connection_timeout = timeout;
+    if (timeout >= 0) connection_timeout = static_cast<unsigned int>(timeout);
+}
+
+void WebSocketClient::setMaxMissedPongs(int count) {
+    if (count >= 1) max_missed_pongs = count;
 }
 
 void WebSocketClient::enableCompression(bool enable) {
@@ -198,6 +202,7 @@ void WebSocketClient::connect() {
     cfg.url_valid = url_valid;
     cfg.ping_interval = ping_interval;
     cfg.connection_timeout = connection_timeout;
+    cfg.max_missed_pongs = max_missed_pongs;
     cfg.headers = extra_headers;
     cfg.tls = tls_options;
     cfg.compression_requested = compression_requested;

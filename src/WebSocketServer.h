@@ -45,6 +45,13 @@ public:
 	 */
 	bool send(ConnectionId id, const std::string& payload, bool binary = false);
 
+	/** @brief Schedule graceful WebSocket closure on the server event loop.
+	 * Thread-safe, including from callbacks. True means accepted, not completed.
+	 * An upgraded connection receives onDisconnect when removed.
+	 * Upgraded peers receive Close 1000; unresponsive peers are dropped after a bounded timeout.
+	 */
+	bool disconnect(ConnectionId id);
+
 	/** @brief Queue a text or binary message for all connected clients. */
 	void broadcast(const std::string& payload, bool binary = false);
 
@@ -77,6 +84,17 @@ public:
 	 * Default 15 seconds. Applies to newly accepted sockets; checked by the heartbeat.
 	 */
 	void setHandshakeTimeout(uint32_t seconds);
+
+	/** @brief Listen backlog (default 128). Positive values only; configure before listen. */
+	void setListenBacklog(int backlog);
+
+	/** @brief Active ping interval (default 30s); zero disables active pings.
+	 * Configure before listen; negative values are ignored.
+	 */
+	void setPingInterval(int seconds);
+
+	/** @brief Pong deadline (default 10s). Positive values only; configure before listen. */
+	void setPongTimeout(int seconds);
 
 	/** @brief Register a callback invoked after a successful WebSocket upgrade. */
 	void onConnect(ConnectCallback callback);

@@ -226,14 +226,23 @@ public:
      *
      * \param seconds Ping interval in seconds.
      *                A value of 0 disables automatic pings.
+     * Call before connect(). Negative values are ignored.
      */
     void setPingInterval(int interval);
 
     /**
-     * \brief Set the connection timout.
+     * \brief Set the maximum number of unanswered pings (default: 2).
+     * Call before connect(). Values below 1 are ignored.
+     * To disable automatic pings, use setPingInterval(0).
+     */
+    void setMaxMissedPongs(int count);
+
+    /**
+     * \brief Set the connection timeout.
      *
      * \param timeout Timeout in seconds.
      *                A value of 0 disables connection timeout.
+     * Call before connect(). Negative values are ignored.
      */
     void setConnectionTimeout(int timeout);
 
@@ -254,6 +263,7 @@ private:
     bool url_valid = false;
     unsigned int ping_interval = 0;
     unsigned int connection_timeout = 1;
+    int max_missed_pongs = 2;
     bool compression_requested = true;
 
     static bool isHostIPAddress(const std::string& host);
