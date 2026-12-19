@@ -3,7 +3,7 @@
 [![Autobahn TestSuite](https://img.shields.io/badge/Autobahn-passing-brightgreen)](https://amigniter.github.io/libwsc/autobahn/)
 [![Build libwsc](https://github.com/amigniter/libwsc/actions/workflows/ci.yml/badge.svg)](https://github.com/amigniter/libwsc/actions/workflows/ci.yml)
 
-A lightweight, high-performance WebSocket client and server library written in C++11.
+A lightweight C++ WebSocket client and server library, built for real-time communication and production workloads.
 
 Originally written for [mod_audio_stream](https://github.com/amigniter/mod_audio_stream) to provide low-latency audio streaming from FreeSWITCH to a WebSocket endpoint.
 
