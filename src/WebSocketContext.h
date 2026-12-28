@@ -87,6 +87,8 @@ public:
 
     void start();
     void stop();
+    void stop(bool wait);
+    bool isStopped();
 
     // IWebSocketSinks overrides
     bool rxCompressionEnabled() const override;

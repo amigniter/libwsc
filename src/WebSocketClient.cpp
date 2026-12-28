@@ -230,3 +230,13 @@ void WebSocketClient::disconnect() {
         ctx->stop();
     }
 }
+
+void WebSocketClient::requestDisconnect() {
+    auto ctx = std::atomic_load(&_ctx);
+    if (ctx) ctx->stop(false);
+}
+
+bool WebSocketClient::isStopped() {
+    auto ctx = std::atomic_load(&_ctx);
+    return !ctx || ctx->isStopped();
+}

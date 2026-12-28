@@ -279,6 +279,10 @@ void WebSocketContext::run() {
 }
 
 void WebSocketContext::stop() {
+    stop(true);
+}
+
+void WebSocketContext::stop(bool wait) {
     stop_requested.store(true, std::memory_order_release);
     std::unique_lock<std::mutex> lock(lifecycle_mutex);
     if (completed) return;
@@ -288,8 +292,13 @@ void WebSocketContext::stop() {
         if (self->running.load()) self->stopNow();
     });
     // Never block a reactor worker, including a different worker.
-    if (!WebSocketEventLoopPool::onWorkerThread())
+    if (wait && !WebSocketEventLoopPool::onWorkerThread())
         lifecycle_cv.wait(lock, [this] { return completed; });
+}
+
+bool WebSocketContext::isStopped() {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex);
+    return completed;
 }
 
 void WebSocketContext::stopNow() {

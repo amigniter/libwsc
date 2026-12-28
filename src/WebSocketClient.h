@@ -120,6 +120,16 @@ public:
     void disconnect();
 
     /**
+     * Request graceful close without waiting, retaining the context so a later
+     * disconnect() can wait for completion. Do not reconnect on this instance
+     * until disconnect() has released the old context.
+     */
+    void requestDisconnect();
+
+    /** True once the connection has stopped and user callbacks have returned. */
+    bool isStopped();
+
+    /**
      * \brief Check whether the client is currently connected.
      *
      * \return true if the client is connected, false otherwise.

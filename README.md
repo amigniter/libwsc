@@ -69,6 +69,26 @@ client.setMaxMissedPongs(2);     // default 2
 
 A connection timeout of `0` disables the connection timer. A ping interval of `0` disables automatic client pings. The missed-pong limit controls how many unanswered pings are tolerated before a subsequent heartbeat check reports a ping timeout. Negative timeout or interval values and missed-pong limits below 1 are ignored. Disabling automatic pings does not disable responses to peer PING frames.
 
+### Asynchronous client disconnect (v1.4.0)
+
+* `requestDisconnect()` initiates graceful WebSocket closure without waiting for transport completion.
+* `isStopped()` reports whether the transport has finished.
+* `disconnect()` releases the connection context and retains its existing shutdown behavior.
+
+```cpp
+client.requestDisconnect();
+
+// Continue other application work.
+
+if (client.isStopped()) {
+    client.disconnect();
+}
+```
+
+This is useful when managing multiple concurrent connection shutdowns without
+serializing their close handshakes. Call `disconnect()` before reusing the
+client for a new connection.
+
 ### WebSocket server (since v1.2.0)
 
 * Optional server build (`LIBWSC_BUILD_SERVER=ON`); the client-only build remains the default.
